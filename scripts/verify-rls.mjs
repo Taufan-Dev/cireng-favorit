@@ -1,7 +1,8 @@
 /**
- * Script Pengujian RLS & RBAC Phase 04 (dijalankan manual oleh developer setelah .env.local & migrations siap).
+ * Script Pengujian RLS & RBAC (dijalankan manual oleh developer setelah .env & migrations siap).
  * Penggunaan:
- *   node --env-file=.env.local scripts/verify-rls.mjs
+ *   node --env-file=.env scripts/verify-rls.mjs
+ *   node --env-file=.env scripts/verify-rls.mjs --test-auth --password=password123
  */
 
 import { createClient } from "@supabase/supabase-js";
@@ -11,7 +12,7 @@ const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
 if (!url || !anonKey) {
   console.error(
-    "❌ NEXT_PUBLIC_SUPABASE_URL atau NEXT_PUBLIC_SUPABASE_ANON_KEY belum diatur di .env.local."
+    "❌ NEXT_PUBLIC_SUPABASE_URL atau NEXT_PUBLIC_SUPABASE_ANON_KEY belum diatur."
   );
   process.exit(1);
 }
@@ -30,7 +31,9 @@ async function runUnauthenticatedChecks() {
     "deduction_entries",
     "payrolls",
     "payroll_details",
+    "payroll_items",
     "audit_logs",
+    "daily_earnings",
   ];
 
   for (const table of tables) {
@@ -48,7 +51,76 @@ async function runUnauthenticatedChecks() {
   }
 }
 
-runUnauthenticatedChecks().catch((err) => {
+async function runAuthenticatedChecks(password) {
+  console.log("\n🔍 Menguji akses terautentikasi & anti-rekursi RLS payroll...");
+
+  const accounts = [
+    { email: "owner.cireng@example.com", role: "super_admin" },
+    { email: "admin.cireng@example.com", role: "admin" },
+    { email: "karyawan.cireng@example.com", role: "employee" },
+  ];
+
+  for (const acc of accounts) {
+    const client = createClient(url, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const { error: signInErr } = await client.auth.signInWithPassword({
+      email: acc.email,
+      password,
+    });
+
+    if (signInErr) {
+      console.error(`  ❌ Login ${acc.role} gagal: ${signInErr.message}`);
+      process.exitCode = 1;
+      continue;
+    }
+
+    for (const table of ["payrolls", "payroll_details", "payroll_items"]) {
+      const { error } = await client.from(table).select("id").limit(5);
+      if (error) {
+        console.error(`  ❌ [${acc.role}] ${table}: ${error.message}`);
+        process.exitCode = 1;
+      } else {
+        console.log(`  ✅ [${acc.role}] ${table}: query OK (tanpa rekursi)`);
+      }
+    }
+
+    // Pastikan employee tidak bisa membaca audit_logs
+    if (acc.role === "employee") {
+      const { data: auditRows, error: auditErr } = await client
+        .from("audit_logs")
+        .select("id")
+        .limit(5);
+      if (!auditErr && auditRows && auditRows.length > 0) {
+        console.error("  ❌ [employee] audit_logs BOCOR!");
+        process.exitCode = 1;
+      } else {
+        console.log("  ✅ [employee] audit_logs: terisolasi");
+      }
+    }
+  }
+}
+
+async function main() {
+  await runUnauthenticatedChecks();
+
+  if (process.argv.includes("--test-auth")) {
+    const argPass = process.argv
+      .find((a) => a.startsWith("--password="))
+      ?.slice("--password=".length);
+    const password = argPass ?? process.env.DEV_SEED_PASSWORD;
+    if (!password) {
+      console.error(
+        "\n❌ Sertakan --password=... atau DEV_SEED_PASSWORD untuk pengujian terautentikasi."
+      );
+      process.exit(1);
+    }
+    await runAuthenticatedChecks(password);
+  }
+}
+
+main().catch((err) => {
   console.error("Gagal menjalankan pengujian RLS:", err);
   process.exit(1);
 });

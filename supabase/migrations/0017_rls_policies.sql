@@ -287,7 +287,69 @@ CREATE POLICY deduction_entries_update_policy ON public.deduction_entries
   )
   WITH CHECK (public.is_admin_or_super_admin());
 
--- 11. RLS: payrolls
+-- 11. RLS: payrolls (pakai SECURITY DEFINER helper untuk mencegah rekursi silang)
+CREATE OR REPLACE FUNCTION public.can_employee_view_payroll(p_payroll_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.payroll_details pd
+    WHERE pd.payroll_id = p_payroll_id
+      AND pd.employee_id = public.get_my_employee_id()
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_payroll_published_or_revised(p_payroll_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.payrolls p
+    WHERE p.id = p_payroll_id
+      AND p.status IN ('published', 'revised')
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_payroll_editable_by_admin(p_payroll_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.payrolls p
+    WHERE p.id = p_payroll_id
+      AND p.status IN ('draft', 'reviewed')
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_employee_view_payroll_item(p_payroll_detail_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.payroll_details pd
+    INNER JOIN public.payrolls p ON p.id = pd.payroll_id
+    WHERE pd.id = p_payroll_detail_id
+      AND pd.employee_id = public.get_my_employee_id()
+      AND p.status IN ('published', 'revised')
+  );
+$$;
+
 DROP POLICY IF EXISTS payrolls_select_policy ON public.payrolls;
 CREATE POLICY payrolls_select_policy ON public.payrolls
   FOR SELECT TO authenticated
@@ -295,11 +357,7 @@ CREATE POLICY payrolls_select_policy ON public.payrolls
     public.is_admin_or_super_admin()
     OR (
       status IN ('published', 'revised')
-      AND EXISTS (
-        SELECT 1 FROM public.payroll_details pd
-        WHERE pd.payroll_id = payrolls.id
-          AND pd.employee_id = public.get_my_employee_id()
-      )
+      AND public.can_employee_view_payroll(id)
     )
   );
 
@@ -328,11 +386,7 @@ CREATE POLICY payroll_details_select_policy ON public.payroll_details
     public.is_admin_or_super_admin()
     OR (
       employee_id = public.get_my_employee_id()
-      AND EXISTS (
-        SELECT 1 FROM public.payrolls p
-        WHERE p.id = payroll_details.payroll_id
-          AND p.status IN ('published', 'revised')
-      )
+      AND public.is_payroll_published_or_revised(payroll_id)
     )
   );
 
@@ -348,11 +402,7 @@ CREATE POLICY payroll_details_update_policy ON public.payroll_details
     public.is_super_admin()
     OR (
       public.get_my_role() = 'admin'
-      AND EXISTS (
-        SELECT 1 FROM public.payrolls p
-        WHERE p.id = payroll_details.payroll_id
-          AND p.status IN ('draft', 'reviewed')
-      )
+      AND public.is_payroll_editable_by_admin(payroll_id)
     )
   )
   WITH CHECK (public.is_admin_or_super_admin());
@@ -363,14 +413,7 @@ CREATE POLICY payroll_items_select_policy ON public.payroll_items
   FOR SELECT TO authenticated
   USING (
     public.is_admin_or_super_admin()
-    OR EXISTS (
-      SELECT 1
-      FROM public.payroll_details pd
-      INNER JOIN public.payrolls p ON p.id = pd.payroll_id
-      WHERE pd.id = payroll_items.payroll_detail_id
-        AND pd.employee_id = public.get_my_employee_id()
-        AND p.status IN ('published', 'revised')
-    )
+    OR public.can_employee_view_payroll_item(payroll_detail_id)
   );
 
 DROP POLICY IF EXISTS payroll_items_insert_policy ON public.payroll_items;
